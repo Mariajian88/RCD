@@ -53,8 +53,27 @@ double gMax;
 bool gGenMode; // tames generation mode
 bool gIsOpsLimit;
 
+//
+
 bool gSaveCheckpoints = false;
-char gCheckpointFileName[256] = {0};
+std::string gClientID;
+std::string gSoftVersion = "3.35";
+int gLastCheckpointDay = -1;
+std::string gRawParams;
+#include <ctime>
+#include <cstdio>
+#include <string>
+#include <sstream>
+#include <iomanip>
+#include <functional>
+#include <fstream>
+#include <vector>
+char gCheckpointFileName[1024] = {0};
+static std::vector<std::string> gPoolCheckpoints;
+static size_t gSavedLines = 0;
+static constexpr char ACK_MARK[] = "[ACK]";
+
+//
 
 #pragma pack(push, 1)
 struct DBRec
@@ -135,6 +154,7 @@ void *kang_thr_proc(void *data)
 	return 0;
 }
 #endif
+
 void AddPointsToList(u32 *data, int pnt_cnt, u64 ops_cnt)
 {
 	csAddPoints.Enter();
@@ -189,6 +209,136 @@ bool Collision_SOTA(EcPoint &pnt, EcInt t, int TameType, EcInt w, int WildType, 
 	}
 }
 
+void AddCheckpointsToList(u8 *pPntList2, int cnt)
+{
+	gPoolCheckpoints.reserve(gPoolCheckpoints.size() + cnt);
+	for (int i = 0; i < cnt; ++i)
+	{
+		u8 *p = pPntList2 + i * GPU_DP_SIZE;
+		char buf[104];
+		for (int j = 0; j < 12; ++j)
+			sprintf(buf + j * 2, "%02x", p[11 - j]);
+		buf[24] = ' ';
+		u8 d[24];
+		for (int j = 0; j < 24; ++j)
+			d[j] = p[16 + j];
+		if ((d[23] & 0xF0) == 0xF0)
+		{
+			u8 result[24];
+			int borrow = 0;
+			for (int k = 0; k < 24; ++k)
+			{
+				int sub = 0xFF - d[k] - borrow;
+				if (sub < 0)
+				{
+					sub += 0x100;
+					borrow = 1;
+				}
+				else
+				{
+					borrow = 0;
+				}
+				result[k] = sub;
+			}
+			borrow = 1;
+			for (int k = 0; k < 24; ++k)
+			{
+				int sum = result[k] + borrow;
+				result[k] = sum & 0xFF;
+				borrow = (sum > 0xFF) ? 1 : 0;
+			}
+			for (int k = 0; k < 24; ++k)
+				d[k] = result[k];
+		}
+		for (int j = 0; j < 8; ++j)
+			sprintf(buf + 25 + j * 2, "00");
+		for (int j = 0; j < 24; ++j)
+			sprintf(buf + 41 + j * 2, "%02x", d[23 - j]);
+		int type = p[40];
+		snprintf(buf + 25 + 64, 16, " TYPE:%d", type);
+		gPoolCheckpoints.emplace_back(buf);
+	}
+}
+
+void GenerateCheckpointFileName()
+{
+	time_t now = time(nullptr);
+	struct tm *t = localtime(&now);
+	char datebuf[9];
+	snprintf(datebuf, sizeof(datebuf), "%02d-%02d-%02d",
+			 t->tm_mday, t->tm_mon + 1, (t->tm_year + 1900) % 100);
+	char hexBufX[65] = {0};
+	char hexBufY[65] = {0};
+	char hexBufStart[129] = {0};
+	gPubKey.x.GetHexStr(hexBufX);
+	gPubKey.y.GetHexStr(hexBufY);
+	gStart.GetHexStr(hexBufStart);
+
+	std::string toHash =
+		std::to_string(gDP) +
+		std::to_string(gRange) +
+		hexBufStart +
+		hexBufX +
+		hexBufY;
+	uint32_t rawHash = static_cast<uint32_t>(
+		std::hash<std::string>{}(toHash) & 0xFFFF);
+	std::ostringstream oss;
+	oss << std::hex << std::setw(4) << std::setfill('0') << rawHash;
+	std::string hashShort = oss.str();
+	snprintf(gCheckpointFileName, sizeof(gCheckpointFileName),
+			 "CHECKPOINTS.%s.%s.%s.TXT",
+			 datebuf,
+			 gClientID.c_str(),
+			 hashShort.c_str());
+}
+
+void SaveInitialParamsToFile()
+{
+	std::ifstream check(gCheckpointFileName);
+	if (check.good())
+		return;
+	FILE *f = fopen(gCheckpointFileName, "a");
+	if (f)
+	{
+		fprintf(f, "%s\n", gRawParams.c_str());
+		fclose(f);
+	}
+	else
+	{
+		printf("Error: cannot create initial checkpoint file.\n");
+	}
+}
+
+void SaveCheckpointToFile()
+{
+	size_t total_lines = gPoolCheckpoints.size();
+	if (gSavedLines >= total_lines)
+		return;
+	std::string buffer;
+	buffer.reserve((total_lines - gSavedLines) * 90);
+	for (size_t i = gSavedLines; i < total_lines; ++i)
+	{
+		buffer += gPoolCheckpoints[i];
+		bool is_last = (i + 1 == total_lines) && (gSavedLines == total_lines);
+		if (is_last)
+			buffer.append(ACK_MARK);
+		buffer.push_back('\n');
+	}
+	FILE *f = fopen(gCheckpointFileName, "a");
+	if (!f)
+	{
+		printf("Error: cannot open checkpoint file for appending.\n");
+		return;
+	}
+	size_t written = fwrite(buffer.data(), 1, buffer.size(), f);
+	if (written != buffer.size())
+	{
+		printf("Error: failed to write checkpoint lines to file.\n");
+	}
+	fclose(f);
+	gSavedLines = total_lines;
+}
+
 void CheckNewPoints()
 {
 	csAddPoints.Enter();
@@ -205,29 +355,7 @@ void CheckNewPoints()
 
 	if (gSaveCheckpoints)
 	{
-		FILE *checkpointFile = fopen(gCheckpointFileName, "a");
-		if (checkpointFile)
-		{
-			for (int i = 0; i < cnt; i++)
-			{
-				DBRec nrec;
-				u8 *p = pPntList2 + i * GPU_DP_SIZE;
-				memcpy(nrec.x, p, 12);
-				memcpy(nrec.d, p + 16, 22);
-				nrec.type = gGenMode ? TAME : p[40];
-
-				char x_str[25], d_str[45];
-				for (int j = 0; j < 12; ++j)
-					sprintf(x_str + j * 2, "%02X", nrec.x[j]);
-				x_str[24] = 0;
-				for (int j = 0; j < 22; ++j)
-					sprintf(d_str + j * 2, "%02X", nrec.d[j]);
-				d_str[44] = 0;
-
-				fprintf(checkpointFile, "%s %s TYPE:%d\n", x_str, d_str, nrec.type);
-			}
-			fclose(checkpointFile);
-		}
+		AddCheckpointsToList(pPntList2, cnt);
 	}
 
 	for (int i = 0; i < cnt; i++)
@@ -320,24 +448,56 @@ void ShowStats(u64 tm_start, double exp_ops, double dp_val)
 	}
 #endif
 
+	if (gSaveCheckpoints)
+	{
+		time_t now = time(nullptr);
+		struct tm *tmNow = localtime(&now);
+		int day = tmNow->tm_mday;
+		if (day != gLastCheckpointDay)
+		{
+			gLastCheckpointDay = day;
+			GenerateCheckpointFileName();
+			SaveInitialParamsToFile();
+		}
+	}
+	if (gSaveCheckpoints)
+	{
+		SaveCheckpointToFile();
+	}
+
 	int speed = GpuKangs[0]->GetStatsSpeed();
 	for (int i = 1; i < GpuCnt; i++)
 		speed += GpuKangs[i]->GetStatsSpeed();
 
 	u64 est_dps_cnt = (u64)(exp_ops / dp_val);
+
 	u64 exp_sec = 0xFFFFFFFFFFFFFFFFull;
 	if (speed)
-		exp_sec = (u64)((exp_ops / 1000000) / speed); // in sec
-	u64 exp_days = exp_sec / (3600 * 24);
-	int exp_hours = (int)(exp_sec - exp_days * (3600 * 24)) / 3600;
-	int exp_min = (int)(exp_sec - exp_days * (3600 * 24) - exp_hours * 3600) / 60;
+		exp_sec = (u64)((exp_ops / 1000000) / speed);
 
-	u64 sec = (GetTickCount64() - tm_start) / 1000;
-	u64 days = sec / (3600 * 24);
-	int hours = (int)(sec - days * (3600 * 24)) / 3600;
-	int min = (int)(sec - days * (3600 * 24) - hours * 3600) / 60;
+	u64 exp_days = exp_sec / 86400;
+	u64 exp_hours = (exp_sec % 86400) / 3600;
+	u64 exp_min = (exp_sec % 3600) / 60;
 
-	printf("%sSpeed: %d MKeys/s, Err: %d, DPs: %lluK/%lluK, Time: %llud:%02dh:%02dm/%llud:%02dh:%02dm\r\n", gGenMode ? "GEN: " : (IsBench ? "BENCH: " : "MAIN: "), speed, gTotalErrors, db.GetBlockCnt() / 1000, est_dps_cnt / 1000, days, hours, min, exp_days, exp_hours, exp_min);
+	u64 exp_years = exp_days / 365;
+	u64 rem_days = exp_days % 365;
+
+	u64 elapsed_sec = (GetTickCount64() - tm_start) / 1000;
+	u64 days = elapsed_sec / 86400;
+	u64 hours = (elapsed_sec % 86400) / 3600;
+	u64 min = (elapsed_sec % 3600) / 60;
+	u64 sec = elapsed_sec % 60;
+
+	const char *mode_str = gGenMode	 ? "GEN: "
+						   : IsBench ? "BENCH: "
+									 : "MAIN: ";
+
+	printf("\n%s\n", mode_str);
+	printf("%-8s%d MKeys/s, Err: %d\n", "Speed:", speed, gTotalErrors);
+	printf("%-8s%llu / %lluK\n", "DPs:", db.GetBlockCnt(), est_dps_cnt / 1000);
+	printf("%-8s%llud:%02lluh:%02llum:%02llus / %lluy:%llud:%02lluh:%02llum\n", "Time:",
+		   days, hours, min, sec,
+		   exp_years, rem_days, exp_hours, exp_min);
 }
 
 bool SolvePoint(EcPoint PntToSolve, int Range, int DP, EcInt *pk_res)
@@ -347,7 +507,7 @@ bool SolvePoint(EcPoint PntToSolve, int Range, int DP, EcInt *pk_res)
 		printf("Unsupported Range value (%d)!\r\n", Range);
 		return false;
 	}
-	if ((DP < 13) || (DP > 60))
+	if ((DP < 14) || (DP > 60))
 	{
 		printf("Unsupported DP value (%d)!\r\n", DP);
 		return false;
@@ -493,9 +653,7 @@ bool SolvePoint(EcPoint PntToSolve, int Range, int DP, EcInt *pk_res)
 			break;
 		}
 	}
-
-	CheckNewPoints(); // ####################################################
-
+	ShowStats(tm0, ops, dp_val);
 	printf("Stopping work ...\r\n");
 	for (int i = 0; i < GpuCnt; i++)
 		GpuKangs[i]->Stop();
@@ -559,15 +717,11 @@ bool ParseCommandLine(int argc, char *argv[])
 				gGPUs_Mask[gpus[i] - '0'] = 1;
 			}
 		}
-		else if (strcmp(argument, "-cpoint") == 0)
-		{
-			gSaveCheckpoints = true;
-		}
 		else if (strcmp(argument, "-dp") == 0)
 		{
 			int val = atoi(argv[ci]);
 			ci++;
-			if ((val < 13) || (val > 60))
+			if ((val < 14) || (val > 60))
 			{
 				printf("error: invalid value for -dp option\r\n");
 				return false;
@@ -620,12 +774,66 @@ bool ParseCommandLine(int argc, char *argv[])
 			}
 			gMax = val;
 		}
+		else if (strcmp(argument, "-nodeID") == 0)
+		{
+			if (ci >= argc)
+			{
+				printf("error: missing value after -nodeID option\n");
+				return false;
+			}
+			std::string id = argv[ci++];
+			if (id.empty() || id[0] != '@')
+			{
+				printf("error: nodeID must start with '@'\n");
+				return false;
+			}
+			if (id.length() > 20)
+			{
+				printf("error: nodeID length must not exceed 20 characters\n");
+				return false;
+			}
+			// for (size_t i = 1; i < id.length(); ++i)
+			// {
+			// 	if (!std::isalnum(static_cast<unsigned char>(id[i])))
+			// 	{
+			// 		printf("error: invalid character '%c' in nodeID\n", id[i]);
+			// 		return false;
+			// 	}
+			// }
+			gSaveCheckpoints = true;
+			gClientID = id;
+		}
 		else
 		{
 			printf("error: unknown option %s\r\n", argument);
 			return false;
 		}
 	}
+
+	if (gSaveCheckpoints)
+	{
+		printf("Checkpoint saving mode is enabled.\n");
+		gRawParams.clear();
+		for (int i = 1; i < argc; ++i)
+		{
+			if (strcmp(argv[i], "-dp") == 0 ||
+				strcmp(argv[i], "-range") == 0 ||
+				strcmp(argv[i], "-start") == 0 ||
+				strcmp(argv[i], "-pubkey") == 0)
+			{
+				if (!gRawParams.empty())
+					gRawParams += " ";
+				gRawParams += argv[i];
+				if ((i + 1) < argc)
+				{
+					gRawParams += " ";
+					gRawParams += argv[i + 1];
+					++i;
+				}
+			}
+		}
+	}
+
 	if (!gPubKey.x.IsZero())
 		if (!gStartSet || !gRange || !gDP)
 		{
@@ -641,6 +849,11 @@ bool ParseCommandLine(int argc, char *argv[])
 		}
 		gGenMode = true;
 	}
+	if (gSaveCheckpoints && gDP < 18)
+	{
+		printf("Error: to save checkpoints DP should be more than 18\n");
+		return false;
+	}
 	return true;
 }
 
@@ -651,11 +864,14 @@ int main(int argc, char *argv[])
 #endif
 
 	printf("********************************************************************************\r\n");
-	printf("*                      Kangaroo v3.1  (c) 2025  Spectrud                       *\r\n");
+	printf("*                                                                              *\r\n");
+	printf("*                         Kangaroo v%-4s(c) 2025                               *\r\n", gSoftVersion.c_str());
+	printf("*                      Edition by Spectrud POOL MODE                           *\r\n");
+	printf("*                                                                              *\r\n");
 	printf("********************************************************************************\r\n\r\n");
 
-	printf("This software is free and open-source: https://github.com/RetiredC\r\n");
-	printf("It demonstrates fast GPU implementation of SOTA Kangaroo method for solving ECDLP\r\n");
+	// printf("This software is free and open-source: https://github.com/RetiredC\r\n");
+	// printf("It demonstrates fast GPU implementation of SOTA Kangaroo method for solving ECDLP\r\n");
 
 #ifdef _WIN32
 	printf("Windows version\r\n");
@@ -676,7 +892,6 @@ int main(int argc, char *argv[])
 	gGenMode = false;
 	gIsOpsLimit = false;
 	memset(gGPUs_Mask, 1, sizeof(gGPUs_Mask));
-
 	if (!ParseCommandLine(argc, argv))
 		return 0;
 
@@ -686,40 +901,6 @@ int main(int argc, char *argv[])
 	{
 		printf("No supported GPUs detected, exit\r\n");
 		return 0;
-	}
-
-	if (gSaveCheckpoints)
-	{
-		std::string params;
-		for (int i = 1; i < argc; ++i)
-		{
-			if (strcmp(argv[i], "-dp") == 0 ||
-				strcmp(argv[i], "-range") == 0 ||
-				strcmp(argv[i], "-start") == 0 ||
-				strcmp(argv[i], "-pubkey") == 0)
-			{
-				if (!params.empty())
-					params += " ";
-				params += argv[i];
-				if ((i + 1) < argc)
-				{
-					params += " ";
-					params += argv[i + 1];
-					++i;
-				}
-			}
-		}
-		time_t now = time(0);
-		struct tm *t = localtime(&now);
-		sprintf(gCheckpointFileName, "CHECKPOINTS.%04d%02d%02d_%02d%02d%02d.TXT",
-				t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
-				t->tm_hour, t->tm_min, t->tm_sec);
-		FILE *f = fopen(gCheckpointFileName, "w");
-		if (f)
-		{
-			fprintf(f, "%s\n", params.c_str());
-			fclose(f);
-		}
 	}
 
 	pPntList = (u8 *)malloc(MAX_CNT_LIST * GPU_DP_SIZE);
